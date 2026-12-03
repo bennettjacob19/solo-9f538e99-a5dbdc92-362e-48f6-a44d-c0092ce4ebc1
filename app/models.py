@@ -136,3 +136,89 @@ class ResetIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     config: Optional[ConfigIn] = None
+
+
+class XoffTrialIn(BaseModel):
+    """XOFF 缓冲余量试算四要素（按接单时当前出口状态独立推演，不改原演练）。
+
+    取值范围严格对应值班员填写口径：待发存储帧数 1～2000；XOFF 总占用水位
+    1～当前总容量（容量是动态的，超出在路由/引擎层返回 409）；数据、信号
+    传播拍数各 1～1000。
+    """
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    pending_frames: int = Field(
+        ...,
+        ge=1,
+        le=2000,
+        validation_alias=AliasChoices(
+            "pending_frames",
+            "pending_storage_frames",
+            "pending",
+            "frames_to_send",
+            "upstream_frames",
+            "frame_count",
+            "storage_frames",
+            "待发存储帧数",
+        ),
+        description="待发存储帧数 N：上游在试算中还会每拍发一帧的存储帧总数（1～2000），上游序号按发送顺序从 1 编号",
+        examples=[12],
+    )
+    watermark: int = Field(
+        ...,
+        ge=1,
+        le=100_000,
+        validation_alias=AliasChoices(
+            "watermark",
+            "xoff_watermark",
+            "xoff_threshold",
+            "threshold",
+            "occupancy_watermark",
+            "total_occupancy_watermark",
+            "xoff_level",
+            "触发水位",
+            "水位",
+        ),
+        description="触发 XOFF 的总占用水位 W：两级队列占用合计达到该值即发 XOFF；合法范围 1～当前总缓存容量",
+        examples=[6],
+    )
+    data_propagation_ticks: int = Field(
+        ...,
+        ge=1,
+        le=1000,
+        validation_alias=AliasChoices(
+            "data_propagation_ticks",
+            "data_propagation",
+            "data_delay_ticks",
+            "data_delay",
+            "data_prop_ticks",
+            "data_latency_ticks",
+            "data_ticks",
+            "data_propagation_delay",
+            "数据传播拍数",
+            "数据传播",
+        ),
+        description="数据帧传播拍数 D：上游发送拍 + D 为数据帧到达出口的拍（1～1000）",
+        examples=[2],
+    )
+    signal_propagation_ticks: int = Field(
+        ...,
+        ge=1,
+        le=1000,
+        validation_alias=AliasChoices(
+            "signal_propagation_ticks",
+            "signal_propagation",
+            "signal_delay_ticks",
+            "signal_delay",
+            "signal_prop_ticks",
+            "signal_latency_ticks",
+            "xoff_propagation_ticks",
+            "xoff_delay_ticks",
+            "signal_ticks",
+            "信号传播拍数",
+            "信号传播",
+        ),
+        description="XOFF 信号传播拍数 S：XOFF 发出拍 + S 为信号到达上游、上游停发的生效拍（1～1000）",
+        examples=[3],
+    )

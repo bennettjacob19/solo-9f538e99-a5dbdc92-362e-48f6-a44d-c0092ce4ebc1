@@ -1,5 +1,6 @@
 # 运行时依赖（已在 Python 3.11 / linux x86_64 下按此锁定组合实测：
-# 核心自测 77 项断言 + TestClient 接口测试 9 项全部通过，/docs 与 /openapi.json 正常）
+# 核心自测 145 项断言（含 XOFF 信号跨拍/满缓存拒收）+ TestClient 接口测试 18 项全部通过，
+# /docs 与 /openapi.json 正常）
 fastapi==0.115.6
 starlette==0.41.3
 pydantic==2.10.4

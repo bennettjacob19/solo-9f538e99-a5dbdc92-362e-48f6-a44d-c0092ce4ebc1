@@ -393,6 +393,62 @@ class Simulation:
             )
         return discarded_numbers
 
+    # ----------------------------------------------------------------- xoff trial
+    def admit_upstream_arrival(
+        self, *, number: int, upstream_seq: int, arrival_tick: int
+    ) -> FrameRecord:
+        """XOFF 缓冲试算专用：接收一帧经数据传播后到达出口的上游存储帧。
+
+        准入规则与 :meth:`submit_frame` 完全一致（隔离态 storage 一律按
+        ``isolated`` 拒收；两级合计达到容量按 ``buffer_full`` 拒收；否则入存储
+        队列）。区别仅在于：
+
+        * 拍号由试算循环按「每拍先接收到达帧」的接收阶段显式给定
+          （调用时 ``self.tick`` 尚未经 :meth:`advance_tick` 推进到该拍）；
+        * 试算在会话的深拷贝上运行，故不写会话事件流，结果由试算引擎汇总。
+
+        ``upstream_seq`` 是上游待发批次内的序号（从 1 起），``number`` 是试算
+        为该到达帧分配的会话内合成编号（与真实帧编号命名空间不相交）。
+        """
+        record = FrameRecord(
+            number=number,
+            kind=Kind.STORAGE.value,
+            submit_seq=self._submit_seq + 1,
+            submitted_tick=arrival_tick,
+            detail=(
+                f"XOFF 试算：上游第 {upstream_seq} 个待发存储帧经数据传播后，"
+                f"于第 {arrival_tick} 拍到达出口接收阶段"
+            ),
+        )
+        self._submit_seq += 1
+        self.frames[number] = record
+
+        total = self.occupancy()["total"]
+
+        if self.isolation is IsolationState.ISOLATED:
+            record.status = FrameStatus.REJECTED.value
+            record.resolved_tick = arrival_tick
+            record.reason = REASON_ISOLATED
+            record.detail = (
+                f"XOFF 试算：上游序号 {upstream_seq} 的存储帧于第 {arrival_tick} 拍到达，"
+                "存储优先级处于隔离态，按策略拒收（隔离拒收与满缓存拒收分开计数）"
+            )
+            return record
+
+        if total >= self.config.buffer_capacity:
+            record.status = FrameStatus.REJECTED.value
+            record.resolved_tick = arrival_tick
+            record.reason = REASON_BUFFER_FULL
+            record.detail = (
+                f"XOFF 试算：上游序号 {upstream_seq} 的存储帧于第 {arrival_tick} 拍到达时，"
+                f"两级占用合计 {total}/{self.config.buffer_capacity} 已达总容量硬上限，"
+                "本帧被满缓存拒收"
+            )
+            return record
+
+        self.storage_q.append(record)
+        return record
+
     # ------------------------------------------------------------------ ticks
     def advance_tick(self) -> TickReport:
         """推进一拍，返回本拍报告。"""

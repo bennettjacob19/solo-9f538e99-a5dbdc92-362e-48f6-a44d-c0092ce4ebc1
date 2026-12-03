@@ -31,6 +31,12 @@ from app.sim import (  # noqa: E402
     IsolationState,
     Simulation,
 )
+from app.xoff import (  # noqa: E402
+    ISSUE_BASIS_NEVER,
+    ISSUE_BASIS_START,
+    XoffTrialParams,
+    run_xoff_trial,
+)
 
 CHECKS = 0
 FAILURES: List[str] = []
@@ -301,6 +307,295 @@ def test_queries_and_records() -> None:
           f"事件时间线包含 pause_set/frame_sent/isolation_triggered：{types}")
 
 
+def _trace_by_tick(result: dict) -> dict:
+    return {entry["tick"]: entry for entry in result["trace"]}
+
+
+def _expect_invalid(params_factory, tag: str) -> None:
+    """直接调用引擎时越界参数必须抛 InvalidOperationError。"""
+    sim = Simulation(Config(buffer_capacity=8, trigger_ticks=3, recovery_ticks=3))
+    raised = False
+    try:
+        run_xoff_trial(sim, params_factory())
+    except InvalidOperationError:
+        raised = True
+    check(raised, f"[{tag}] 越界/超容量参数抛出 InvalidOperationError")
+
+
+def test_xoff_signal_cross_ticks() -> None:
+    section("场景 6（必测）：XOFF 信号跨拍 —— 拍末首次达水位发出，在途发帧计数")
+    # X1：C=10，起点已有 4 个存储帧；无限暂停使出口本场景不发存储帧；
+    # W=6；上游 N=10 每拍一帧；数据 D=1；信号 S=3。
+    # 手算时序（绝对拍号，T0=0）：
+    #   T1 发 u1(s1->a2)；T2 收 u1 占用5、发 u2(s2->a3)；
+    #   T3 收 u2 占用6 -> 拍末首次达 W，发 XOFF：issue=3，effective=3+3=6；
+    #   T4 收 u3(占7) 发 u4(s4)；T5 收 u4(占8) 发 u5(s5)；
+    #   T6 收 u5(占9)，XOFF 到达生效当拍停发（无 u6）；u5 照常到达。
+    sim = Simulation(Config(buffer_capacity=10, trigger_ticks=100_000, recovery_ticks=3))
+    for number in (1, 2, 3, 4):
+        sim.submit_frame(number, "storage")
+    sim.set_pause(None)  # 无限暂停：试算内出口不发送存储帧，占用只随到达增长
+
+    result = run_xoff_trial(sim, XoffTrialParams(
+        pending_frames=10, watermark=6,
+        data_propagation_ticks=1, signal_propagation_ticks=3,
+    ))
+    by_tick = _trace_by_tick(result)
+
+    check(result["start_tick"] == 0, f"起点拍号为接单时 tick=0（实际 {result['start_tick']}）")
+    check(result["xoff_issued"] is True, "水位被触及，XOFF 已发出")
+    check(result["xoff_issue_tick"] == 3,
+          f"XOFF 在第 3 拍拍末首次达水位时发出（实际 {result['xoff_issue_tick']}）")
+    check(result["xoff_effective_tick"] == 6,
+          f"信号传播 3 拍后第 6 拍生效（实际 {result['xoff_effective_tick']}）")
+    check(result["xoff"]["issue_basis"] == "first_cross_at_tick_end",
+          f"发出依据为拍末首次跨越（实际 {result['xoff']['issue_basis']}）")
+    check(result["xoff"]["issue_offset_from_start"] == 3
+          and result["xoff"]["effective_offset_from_start"] == 6,
+          "相对起点偏移同为 3/6")
+    check(result["frames_sent_during_signal_transit"] == 2,
+          f"信号在途（拍 4、5）上游发了 u4/u5 共 2 帧（实际 "
+          f"{result['frames_sent_during_signal_transit']}）")
+    check(result["upstream"]["sent_frames"] == 5,
+          f"上游实际发出 5 帧后在生效拍停发（实际 {result['upstream']['sent_frames']}）")
+    check(result["upstream"]["finish_reason"] == "xoff_received_stopped"
+          and result["upstream"]["stop_tick"] == 6,
+          f"终止原因为 XOFF 到达停发，停发拍=6（实际 {result['upstream']['finish_reason']}/"
+          f"{result['upstream']['stop_tick']}）")
+    send_ticks = [(item["upstream_seq"], item["send_tick"], item["arrival_tick"])
+                  for item in result["upstream"]["send_ledger"]]
+    check(send_ticks == [(1, 1, 2), (2, 2, 3), (3, 3, 4), (4, 4, 5), (5, 5, 6)],
+          f"发送/到达台账逐帧正确：{send_ticks}")
+    # 用台账独立复算在途计数（开区间 issue < send < effective）。
+    recomputed = [it["upstream_seq"] for it in result["upstream"]["send_ledger"]
+                  if 3 < it["send_tick"] < 6]
+    check(recomputed == [4, 5], f"台账复算在途帧序号为 [4,5]（实际 {recomputed}）")
+    check(by_tick[3]["xoff"]["event"] == "issued_at_tick_end", "第 3 拍 trace 记录 XOFF 拍末发出")
+    check(by_tick[6]["xoff"]["event"] == "effective_arrived_at_upstream",
+          "第 6 拍 trace 记录 XOFF 生效")
+    check(by_tick[6]["upstream_stop"] is not None
+          and by_tick[6]["upstream_stop"]["reason"] == "xoff_arrived",
+          "生效拍当拍上游停发（trace 有 upstream_stop）")
+    u5_arrival = [a for a in by_tick[6]["arrivals"] if a["upstream_seq"] == 5]
+    check(len(u5_arrival) == 1 and u5_arrival[0]["status"] == "queued",
+          "生效拍之前已发的 u5 照常到达并准入（已发帧照常到达）")
+    check(result["buffer_full_rejected_count"] == 0
+          and result["isolated_rejected_count"] == 0,
+          "本场景无任何拒收（最高占用 9/10）")
+    max_occ = max(e["occupancy_after"] for e in result["trace"])
+    check(max_occ == 9 and all(e["occupancy_after"] <= 10 for e in result["trace"]),
+          f"全程占用不超过容量，峰值 {max_occ}")
+    check(result["completed_tick"] == 6 and result["ticks_simulated"] == 6,
+          "全部到达与信号处理完后于第 6 拍结束试算")
+
+    # 原会话必须纹丝不动（试算在深拷贝上）。
+    check(sim.tick == 0 and sim.isolation is IsolationState.NORMAL,
+          "试算后原演练拍号仍为 0、状态 normal")
+    check(sim.occupancy()["total"] == 4 and [f.number for f in sim.storage_q] == [1, 2, 3, 4],
+          "原演练队列与占用不变（仍是 #1..#4）")
+    check(sim.pause_remaining is None, "原演练无限暂停状态不变")
+    check(len(sim.frames) == 4, "原演练帧记录数仍为 4（合成试算帧不写入原会话）")
+
+    # 6b：起点已达水位 -> 起点即发；S=2/D=2 时在途 1 帧，且终点要等晚到数据。
+    sim_b = Simulation(Config(buffer_capacity=10, trigger_ticks=100_000, recovery_ticks=3))
+    for number in range(1, 7):
+        sim_b.submit_frame(number, "storage")  # O0=6 >= W=6
+    sim_b.set_pause(None)
+    rb = run_xoff_trial(sim_b, XoffTrialParams(
+        pending_frames=5, watermark=6,
+        data_propagation_ticks=2, signal_propagation_ticks=2,
+    ))
+    check(rb["xoff_issue_tick"] == 0 and rb["xoff_effective_tick"] == 2
+          and rb["xoff"]["issue_basis"] == ISSUE_BASIS_START,
+          f"起点已达水位：issue=0/eff=2/依据 start（实际 {rb['xoff_issue_tick']}/"
+          f"{rb['xoff_effective_tick']}/{rb['xoff']['issue_basis']}）")
+    check(rb["frames_sent_during_signal_transit"] == 1
+          and [i["upstream_seq"] for i in rb["upstream"]["send_ledger"]] == [1],
+          "S=2 时仅 T1 的 u1 落在在途窗口，T2 生效停发，共发出 1 帧、在途计 1")
+    check(rb["completed_tick"] == 3,
+          "XOFF 虽在 T2 生效，u1 经 D=2 于 T3 才到达，试算须等到 T3（已发帧都到达）")
+    check(rb["arrivals"]["arrival_ledger"][0]["arrival_tick"] == 3
+          and rb["arrivals"]["arrival_ledger"][0]["status"] == "queued",
+          "u1 到达拍为 send(1)+D(2)=3 且被接纳")
+
+
+def test_xoff_buffer_full_rejection() -> None:
+    section("场景 7（必测）：满缓存拒收 —— 首个被拒帧的上游序号与到达拍；隔离拒收另计")
+    # 7a：起点即满（C=4，O0=4，W=4），D=1/S=2，N=6。
+    #   起点发 XOFF(issue=0,eff=2)；T1 发 u1->T2 到；T2 接收时 4/4 满 ->
+    #   首个满缓存拒收 = 上游序号 1、到达拍 2；同拍 XOFF 生效停发。
+    sim = Simulation(Config(buffer_capacity=4, trigger_ticks=100_000, recovery_ticks=3))
+    for number in (1, 2, 3, 4):
+        sim.submit_frame(number, "storage")
+    sim.set_pause(None)
+    r = run_xoff_trial(sim, XoffTrialParams(
+        pending_frames=6, watermark=4,
+        data_propagation_ticks=1, signal_propagation_ticks=2,
+    ))
+    check(r["first_buffer_full_rejection"] == {"upstream_seq": 1, "arrival_tick": 2},
+          f"首个满缓存拒收为 u1@第2拍（实际 {r['first_buffer_full_rejection']}）")
+    check(r["buffer_full_rejected_count"] == 1, "满缓存拒收共 1 帧")
+    check(r["isolated_rejected_count"] == 0, "正常态无隔离拒收（两类分开计数）")
+    first = r["arrivals"]["buffer_full_rejections"][0]
+    check(first["upstream_seq"] == 1 and first["arrival_tick"] == 2
+          and first["occupancy_at_arrival"] == 4 and first["capacity"] == 4,
+          f"拒收明细带到达时占用 4/4：{first}")
+    check(r["xoff_issue_tick"] == 0 and r["xoff_effective_tick"] == 2
+          and r["frames_sent_during_signal_transit"] == 1,
+          "该序列 XOFF 时序与在途计数正确（0->2，K=1）")
+    check(sim.occupancy()["total"] == 4 and len(sim.frames) == 4,
+          "拒收发生在深拷贝试算中，原会话仍为 4 帧、无试算记录")
+
+    # 7b：拍末跨越水位后才出现满缓存拒收（C=6，O0=4，W=5，D=2，S=2，N=10）。
+    #   T3 收 u1 占5 -> 拍末发 XOFF(issue=3,eff=5)；
+    #   T4 收 u2 占6；T5 收 u3 时 6/6 满 -> 首拒 u3@5；T5 生效停发前 T4 已发 u4->T6；
+    #   T6 收 u4 同样满 -> 第二拒 u4@6。在途窗口 (3,5) 内仅 T4 发的 u4 -> K=1。
+    sim_b = Simulation(Config(buffer_capacity=6, trigger_ticks=100_000, recovery_ticks=3))
+    for number in (1, 2, 3, 4):
+        sim_b.submit_frame(number, "storage")
+    sim_b.set_pause(None)
+    rb = run_xoff_trial(sim_b, XoffTrialParams(
+        pending_frames=10, watermark=5,
+        data_propagation_ticks=2, signal_propagation_ticks=2,
+    ))
+    check(rb["xoff_issue_tick"] == 3 and rb["xoff_effective_tick"] == 5,
+          f"跨越路径 issue=3/eff=5（实际 {rb['xoff_issue_tick']}/{rb['xoff_effective_tick']}）")
+    check(rb["first_buffer_full_rejection"] == {"upstream_seq": 3, "arrival_tick": 5},
+          f"首个满缓存拒收为 u3@第5拍（实际 {rb['first_buffer_full_rejection']}）")
+    check([(x["upstream_seq"], x["arrival_tick"])
+           for x in rb["arrivals"]["buffer_full_rejections"]] == [(3, 5), (4, 6)],
+          "两帧满缓存拒收按到达顺序列出 u3@5、u4@6")
+    check(rb["arrivals"]["admitted"] == 2, "u1/u2 在满之前准入，共接纳 2 个到达帧")
+    check(rb["frames_sent_during_signal_transit"] == 1
+          and [i["upstream_seq"] for i in rb["upstream"]["send_ledger"]] == [1, 2, 3, 4],
+          "在途仅 u4（T4 发送）；上游共发出 u1..u4")
+    for entry in rb["trace"]:
+        for arr in entry["arrivals"]:
+            if arr["reason"] == "buffer_full":
+                check(arr["occupancy_after"] == 6,
+                      f"T{entry['tick']} 拒收时占用恰为容量 6")
+    check(rb["isolated_rejected_count"] == 0, "7b 全程 normal，隔离拒收为 0")
+
+    # 7c：出口按原规则每拍发一帧排空，即使起点达水位也不发生满缓存拒收，
+    #     且混合队列严格 FIFO（原有 #1/#2/#3 先于试算到达帧发送）。
+    sim_c = Simulation(Config(buffer_capacity=3, trigger_ticks=100_000, recovery_ticks=3))
+    for number in (1, 2, 3):
+        sim_c.submit_frame(number, "storage")  # O0=3=W -> 起点 XOFF(0->3, S=3)
+    rc = run_xoff_trial(sim_c, XoffTrialParams(
+        pending_frames=3, watermark=3,
+        data_propagation_ticks=1, signal_propagation_ticks=3,
+    ))
+    by_c = _trace_by_tick(rc)
+    check(rc["buffer_full_rejected_count"] == 0 and rc["isolated_rejected_count"] == 0,
+          "出口逐拍排空，无拒收")
+    check([by_c[t]["egress"]["sent_number"] for t in (1, 2, 3)] == [1, 2, 3],
+          "试算出口仍按原 FIFO 规则逐拍发送原有最老帧 #1/#2/#3")
+    check(rc["trial_final_state"]["occupancy"]["total"] == 2,
+          "试算终点积压为后到达的 u1/u2 两帧（它们在 #3 之后入队）")
+
+
+def test_xoff_isolated_separate_and_state_continuation() -> None:
+    section("场景 8：接单状态接续 —— 隔离拒收另计、暂停计时接续、原演练不受影响")
+    # 8a：接单时已处于隔离（真实演练流程跑到 T0=2），6 帧占满 C=6，暂停剩余 8 拍。
+    sim = Simulation(Config(buffer_capacity=6, trigger_ticks=2, recovery_ticks=3))
+    for number in range(1, 7):
+        sim.submit_frame(number, "storage")
+    sim.set_pause(10)
+    sim.advance_tick()  # T1：进度 1
+    sim.advance_tick()  # T2：进度 2 -> 拍末隔离
+    check(sim.tick == 2 and sim.isolation is IsolationState.ISOLATED, "前置：原演练第 2 拍进入隔离")
+
+    r = run_xoff_trial(sim, XoffTrialParams(
+        pending_frames=5, watermark=6,
+        data_propagation_ticks=1, signal_propagation_ticks=2,
+    ))
+    check(r["start_tick"] == 2, f"起点拍号接续为 2（实际 {r['start_tick']}）")
+    check(r["xoff_issue_tick"] == 2 and r["xoff_effective_tick"] == 4,
+          f"起点占用 6>=W6 即在第 2 拍（起点）发 XOFF，第 4 拍生效（实际 "
+          f"{r['xoff_issue_tick']}/{r['xoff_effective_tick']}）")
+    check(r["isolated_rejected_count"] == 1
+          and r["arrivals"]["isolated_rejections"] == [{"upstream_seq": 1, "arrival_tick": 4}],
+          f"隔离态到达的 u1@4 记为隔离拒收且单独列出：{r['arrivals']['isolated_rejections']}")
+    check(r["buffer_full_rejected_count"] == 0 and r["first_buffer_full_rejection"] is None,
+          "隔离拒收不计入满缓存拒收，首个满缓存拒收为 null")
+    t4 = _trace_by_tick(r)[4]
+    check(t4["arrivals"][0]["reason"] == "isolated"
+          and t4["egress"]["isolation_after"] == "isolated",
+          "第 4 拍 trace 中到达帧 reason=isolated，试算状态机保持隔离")
+    check(r["trial_final_state"]["isolation"]["state"] == "isolated"
+          and r["trial_final_state"]["isolation"]["isolated_since_tick"] == 2,
+          "试算拷贝从接单时点接续隔离状态（isolated_since_tick 仍为 2）")
+
+    # 原演练完全不受试算影响，且随后可照常推进。
+    check(sim.tick == 2 and sim.isolation is IsolationState.ISOLATED,
+          "试算后原会话拍号仍为 2、仍隔离")
+    check(sim.pause_status()["remaining_ticks"] == 8,
+          "原会话限时暂停剩余仍为 8 拍（试算内的倒计时发生在深拷贝上）")
+    check([f.number for f in sim.storage_q] == list(range(1, 7)),
+          "原会话 6 个积压存储帧编号与顺序不变")
+    check(len(sim.frames) == 6, "原会话帧记录仍只有 #1..#6")
+    nxt = sim.advance_tick()  # 原演练照常推进第 3 拍
+    check(nxt.tick == 3 and sim.tick == 3 and nxt.paused is True
+          and sim.pause_status()["remaining_ticks"] == 7,
+          "试算后原演练 /tick 照常从第 3 拍接续，暂停倒计时 8->7")
+
+    # 8b：接单时有限暂停仅剩 1 拍 —— 试算内第 1 拍仍暂停（管理帧优先发送），
+    #     拍末暂停用尽；第 2 拍起暂停解除、存储帧恢复发送；原会话剩余仍为 1。
+    sim_b = Simulation(Config(buffer_capacity=20, trigger_ticks=2, recovery_ticks=3))
+    for number in (1, 2, 3):
+        sim_b.submit_frame(number, "storage")
+    sim_b.submit_frame(100, "management")
+    sim_b.set_pause(1)  # 尚未推进：remaining=1
+    rb = run_xoff_trial(sim_b, XoffTrialParams(
+        pending_frames=3, watermark=1,
+        data_propagation_ticks=5, signal_propagation_ticks=2,
+    ))
+    bt = _trace_by_tick(rb)
+    check(bt[1]["egress"]["paused"] is True
+          and bt[1]["egress"]["sent_number"] == 100
+          and bt[1]["egress"]["sent_kind"] == "management"
+          and bt[1]["egress"]["pause_remaining_after"] == 0,
+          "接续时点的第 1 试算拍：暂停仍生效，管理帧 #100 严格优先发送，拍末暂停用尽")
+    check(bt[2]["egress"]["paused"] is False
+          and bt[2]["egress"]["sent_number"] == 1,
+          "第 2 试算拍暂停已解除，恢复发送最老存储帧 #1")
+    check(sim_b.tick == 0 and sim_b.pause_status()["remaining_ticks"] == 1
+          and sim_b.occupancy()["total"] == 4,
+          "原会话停在接单时点 tick=0、暂停剩余 1、占用 4，未被试算推进")
+
+    # 8c：上游在 XOFF 生效前就发完全部 N，且全程未达水位 -> 不发 XOFF 的终止路径。
+    sim_c = Simulation(Config(buffer_capacity=10, trigger_ticks=3, recovery_ticks=3))
+    rc = run_xoff_trial(sim_c, XoffTrialParams(
+        pending_frames=2, watermark=8,
+        data_propagation_ticks=1, signal_propagation_ticks=3,
+    ))
+    check(rc["xoff_issued"] is False and rc["xoff_issue_tick"] is None
+          and rc["xoff_effective_tick"] is None
+          and rc["xoff"]["issue_basis"] == ISSUE_BASIS_NEVER,
+          "占用始终未达 W=8：不发 XOFF，发出/生效拍号为 null，依据 never_reached")
+    check(rc["upstream"]["sent_frames"] == 2
+          and rc["upstream"]["finish_reason"] == "all_pending_sent"
+          and rc["frames_sent_during_signal_transit"] == 0,
+          "2 帧全部发完（all_pending_sent），无信号在途计数")
+    check(rc["completed_tick"] == 3 and rc["first_buffer_full_rejection"] is None,
+          "等到最后一帧到达（u2: 2+1=3）后结束，无拒收")
+
+    # 8d：入参边界与动态水位校验。
+    _expect_invalid(lambda: XoffTrialParams(0, 1, 1, 1), "N=0 越界")
+    _expect_invalid(lambda: XoffTrialParams(2001, 1, 1, 1), "N=2001 越界")
+    _expect_invalid(lambda: XoffTrialParams(1, 1, 0, 1), "D=0 越界")
+    _expect_invalid(lambda: XoffTrialParams(1, 1, 1001, 1), "D=1001 越界")
+    _expect_invalid(lambda: XoffTrialParams(1, 1, 1, 1001), "S=1001 越界")
+    _expect_invalid(lambda: XoffTrialParams(1, 9, 1, 1), "W>当前容量 8 拒绝")
+    # 合法边界值不抛错（C=1 且已有 1 帧 -> O0=W=1 起点即发；D=S=1000 拉长跨拍）。
+    edge_sim = Simulation(Config(buffer_capacity=1, trigger_ticks=1, recovery_ticks=1))
+    edge_sim.submit_frame(1, "storage")
+    edge = run_xoff_trial(edge_sim, XoffTrialParams(1, 1, 1000, 1000))
+    check(edge["params"]["pending_frames"] == 1 and edge["xoff_issue_tick"] == 0
+          and edge["xoff_effective_tick"] == 1000,
+          "边界值 N=1/W=1(=容量)/D=S=1000 可正常试算（起点即发，信号第 1000 拍生效）")
+
+
 def main() -> int:
     print("PFC 单出口演练核心自测（纯标准库）")
     print(f"仓库根目录：{ROOT}")
@@ -309,6 +604,9 @@ def main() -> int:
     test_isolation_reject_discard_and_management_protection()
     test_recovery_window_and_repause_reset()
     test_queries_and_records()
+    test_xoff_signal_cross_ticks()
+    test_xoff_buffer_full_rejection()
+    test_xoff_isolated_separate_and_state_continuation()
 
     print("\n" + "=" * 60)
     print(f"断言 {CHECKS} 项，失败 {len(FAILURES)} 项")

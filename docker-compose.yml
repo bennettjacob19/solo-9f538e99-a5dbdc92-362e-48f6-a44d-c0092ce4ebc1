@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: pfc-egress-drill:1.0.0
+    image: pfc-egress-drill:1.1.0
     container_name: pfc-egress-drill
     ports:
       - "8000:8000"
@@ -19,13 +19,14 @@ services:
       retries: 12
     restart: unless-stopped
 
-  # 可选：在容器内运行纯标准库核心自测（含暂停续期、恢复中再次暂停两个 mandated 场景）
+  # 可选：在容器内运行纯标准库核心自测（含暂停续期、恢复中再次暂停，
+  # 以及 XOFF 信号跨拍 / 满缓存拒收 / 隔离拒收另计等场景，共 145 项断言）
   # 用法：docker compose --profile selftest run --rm selftest
   selftest:
     build:
       context: .
       dockerfile: Dockerfile
-    image: pfc-egress-drill:1.0.0
+    image: pfc-egress-drill:1.1.0
     container_name: pfc-egress-drill-selftest
     profiles: ["selftest"]
     command: ["python", "scripts/self_test.py"]

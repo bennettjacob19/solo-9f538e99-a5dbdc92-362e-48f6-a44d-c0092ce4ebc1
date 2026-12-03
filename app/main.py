@@ -20,6 +20,7 @@ from app.models import (
     FrameIn,
     PauseIn,
     ResetIn,
+    XoffTrialIn,
 )
 from app.sim import (
     Config,
@@ -29,6 +30,7 @@ from app.sim import (
     InvalidOperationError,
     Simulation,
 )
+from app.xoff import XoffTrialParams, run_xoff_trial
 
 sim = Simulation()
 # 同步核心 + 同步路由（线程池执行），用可重入锁保证一次演练操作的原子性。
@@ -36,7 +38,7 @@ lock = threading.RLock()
 
 app = FastAPI(
     title="PFC 单出口：暂停 / 隔离 / 恢复演练",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "面向值班员的单出口离散拍演练：设置总缓存帧数与触发/恢复拍数，"
         "提交带编号的存储帧与管理帧，设定或续延存储级 PFC 暂停，逐拍推进，"
@@ -46,17 +48,30 @@ app = FastAPI(
         "- 两级占用合计始终不超过总缓存帧数。\n"
         "- 隔离前不得丢弃已接收帧；隔离后拒收新存储帧，并可丢弃积压存储帧腾位。\n"
         "- 暂停续延沿用已等待拍数；恢复观察期内再次暂停则恢复计时清零重算。\n"
-        "- 所有帧的拒收 / 丢弃 / 发送均有记录，可经 `GET /frames` 与 `GET /events` 查询。"
+        "- 所有帧的拒收 / 丢弃 / 发送均有记录，可经 `GET /frames` 与 `GET /events` 查询。\n\n"
+        "**XOFF 缓冲余量试算（v1.1 新增）**：`POST /xoff/trial`（或 `GET /xoff/trial`）"
+        "按接单时的队列、配置、暂停与隔离状态**深拷贝独立试算**：填写待发存储帧数（1～2000）、"
+        "XOFF 总占用水位（1～当前总容量）、数据与信号传播拍数（各 1～1000），"
+        "逐拍推演「接收到达帧 → 原规则推进出口 → 上游每拍一帧 → 拍末水位判定发 XOFF」，"
+        "返回起点拍号、XOFF 发出/生效拍号、信号在途期间上游发帧数、首个满缓存拒收帧的"
+        "上游序号与到达拍（隔离拒收另计）和逐拍 trace；原演练会话不受影响。"
     ),
     docs_url="/docs",
     redoc_url="/redoc",
     openapi_url="/openapi.json",
-    tags_metadata=[
+    openapi_tags=[
         {"name": "配置与会话", "description": "设置演练参数、重置会话、健康检查"},
         {"name": "帧提交", "description": "提交带编号的存储帧 / 管理帧（单个或批量）"},
         {"name": "PFC 暂停", "description": "存储级暂停的设定、续延与显式恢复"},
         {"name": "拍推进", "description": "逐拍调度与状态机推进"},
         {"name": "隔离处置", "description": "隔离态丢弃积压存储帧腾位"},
+        {
+            "name": "XOFF 缓冲试算",
+            "description": (
+                "用当前出口状态快照独立试算 XOFF 水位时序与缓冲余量："
+                "信号跨拍、在途发帧计数、满缓存/隔离拒收，不改动原演练"
+            ),
+        },
         {"name": "查询", "description": "隔离状态、两级占用、帧记录与事件时间线"},
     ],
 )
@@ -202,6 +217,71 @@ def discard_storage(req: DiscardIn) -> dict:
             "discarded_count": len(discarded),
             "state": sim.snapshot(),
         }
+
+
+# --------------------------------------------------------------- xoff trial
+@app.post(
+    "/xoff/trial",
+    tags=["XOFF 缓冲试算"],
+    summary="按当前出口状态独立试算 XOFF 缓冲余量与时序（不影响原演练）",
+)
+def xoff_trial(body: XoffTrialIn) -> dict:
+    """从 /docs 直接 Try it out 的试算接口。
+
+    以**接单瞬间**的队列、配置、暂停与隔离状态为起点深拷贝推演：
+
+    - 入参：`pending_frames` 待发存储帧数（1～2000）、`watermark` 触发 XOFF 的
+      总占用水位（1～当前总容量）、`data_propagation_ticks` 与
+      `signal_propagation_ticks` 数据/信号传播拍数（各 1～1000）。
+    - 起点已达水位则起点即发 XOFF；否则每拍「先接收到达帧，再按原规则推进出口」，
+      在拍末首次达到水位时发 XOFF。
+    - 上游每拍发一帧；XOFF 到达生效拍当拍停发，已发帧照常到达。
+    - 返回起点拍号、XOFF 发出/生效拍号、信号在途期间上游发帧数、首个满缓存
+      拒收帧的上游序号与到达拍；隔离拒收在 `isolated_rejected_count` 另计。
+
+    试算在深拷贝上进行，本路由持锁但不修改全局 `sim`；原演练照常收帧和推进。
+    """
+    params = XoffTrialParams(
+        pending_frames=body.pending_frames,
+        watermark=body.watermark,
+        data_propagation_ticks=body.data_propagation_ticks,
+        signal_propagation_ticks=body.signal_propagation_ticks,
+    )
+    with lock:
+        start_tick = sim.tick
+        result = run_xoff_trial(sim, params)
+        # 双保险：引擎只应读取 live；路由层核对原会话拍号未被试算改动。
+        result["live_session"]["tick_at_request"] = start_tick
+        result["live_session"]["tick_after_trial"] = sim.tick
+        result["live_session"]["unchanged"] = sim.tick == start_tick
+        return result
+
+
+@app.get(
+    "/xoff/trial",
+    tags=["XOFF 缓冲试算"],
+    summary="XOFF 试算（GET 查询参数版本，便于 curl / 冒烟）",
+)
+def xoff_trial_get(
+    pending_frames: int = Query(..., ge=1, le=2000, description="待发存储帧数 1～2000"),
+    watermark: int = Query(..., ge=1, le=100_000, description="XOFF 总占用水位（1～当前总容量）"),
+    data_propagation_ticks: int = Query(..., ge=1, le=1000, description="数据传播拍数 1～1000"),
+    signal_propagation_ticks: int = Query(..., ge=1, le=1000, description="信号传播拍数 1～1000"),
+) -> dict:
+    """与 `POST /xoff/trial` 同一引擎，参数走 query string。"""
+    params = XoffTrialParams(
+        pending_frames=pending_frames,
+        watermark=watermark,
+        data_propagation_ticks=data_propagation_ticks,
+        signal_propagation_ticks=signal_propagation_ticks,
+    )
+    with lock:
+        start_tick = sim.tick
+        result = run_xoff_trial(sim, params)
+        result["live_session"]["tick_at_request"] = start_tick
+        result["live_session"]["tick_after_trial"] = sim.tick
+        result["live_session"]["unchanged"] = sim.tick == start_tick
+        return result
 
 
 # -------------------------------------------------------------------- query

@@ -139,6 +139,92 @@ def main() -> int:
     check(occ["total"] <= occ["capacity"] and occ["storage"] + occ["management"] == occ["total"],
           f"最终两级占用不变量成立：{occ}")
 
+    # ============================================================ XOFF 试算
+    print("\n-- XOFF 缓冲余量试算 --")
+    # 场景 A（信号跨拍）：C=10、4 个存储积压、无限暂停；W=6,N=10,D=1,S=3
+    call("POST", "/reset", {"config": {"buffer_capacity": 10, "trigger_ticks": 100000, "recovery_ticks": 3}})
+    for n in (1, 2, 3, 4):
+        call("POST", "/frames", {"number": n, "kind": "storage"})
+    call("POST", "/storage/pause", {"duration_ticks": None})
+    trial = call("POST", "/xoff/trial", {
+        "pending_frames": 10, "watermark": 6,
+        "data_propagation_ticks": 1, "signal_propagation_ticks": 3,
+    })
+    check(trial is not None and trial["start_tick"] == 0, "XOFF 试算起点拍号=0")
+    check(trial["xoff_issue_tick"] == 3 and trial["xoff_effective_tick"] == 6,
+          f"信号跨拍：XOFF 发出拍=3、生效拍=6（实际 {trial['xoff_issue_tick']}/"
+          f"{trial['xoff_effective_tick']}）")
+    check(trial["xoff"]["issue_basis"] == "first_cross_at_tick_end", "未达起点水位 -> 拍末首次跨越发出")
+    check(trial["frames_sent_during_signal_transit"] == 2,
+          f"信号在途期间上游发 2 帧（实际 {trial['frames_sent_during_signal_transit']}）")
+    check(trial["upstream"]["sent_frames"] == 5
+          and trial["upstream"]["finish_reason"] == "xoff_received_stopped",
+          "上游发 5 帧后在生效拍停发")
+    check(trial["buffer_full_rejected_count"] == 0
+          and trial["isolated_rejected_count"] == 0, "跨拍场景无拒收")
+    check(trial["live_session"]["unchanged"] is True
+          and trial["live_session"]["tick_after_trial"] == 0, "试算不改动原会话拍号")
+    live_state = call("GET", "/state")
+    check(live_state["tick"] == 0 and live_state["occupancy"]["total"] == 4
+          and live_state["isolation"]["state"] == "normal",
+          "试算后 GET /state 原演练仍是 tick=0/占用4/normal")
+
+    # 场景 B（满缓存拒收 + 别名兼容）：C=4 占满、W=4 起点即发；别名入参
+    call("POST", "/reset", {"config": {"buffer_capacity": 4, "trigger_ticks": 100000, "recovery_ticks": 3}})
+    for n in (1, 2, 3, 4):
+        call("POST", "/frames", {"number": n, "kind": "storage"})
+    call("POST", "/storage/pause", {"duration_ticks": None})
+    trial2 = call("POST", "/xoff/trial", {
+        "pending_storage_frames": 6, "xoff_watermark": 4,
+        "data_delay_ticks": 1, "signal_delay_ticks": 2,
+    })
+    check(trial2["xoff_issue_tick"] == 0 and trial2["xoff_effective_tick"] == 2
+          and trial2["xoff"]["issue_basis"] == "start_reached_watermark",
+          "起点已达水位 -> 起点即发 XOFF（0->2）")
+    check(trial2["first_buffer_full_rejection"] == {"upstream_seq": 1, "arrival_tick": 2},
+          f"首个满缓存拒收=上游序号1@到达拍2（实际 {trial2['first_buffer_full_rejection']}）")
+    check(trial2["buffer_full_rejected_count"] == 1 and trial2["isolated_rejected_count"] == 0,
+          "满缓存拒收 1 帧、隔离拒收 0 帧（分开计数）")
+
+    # 场景 C（隔离拒收另计）：真实流程跑到隔离后再试算
+    call("POST", "/reset", {"config": {"buffer_capacity": 6, "trigger_ticks": 2, "recovery_ticks": 3}})
+    for n in range(1, 7):
+        call("POST", "/frames", {"number": n, "kind": "storage"})
+    call("POST", "/storage/pause", {"duration_ticks": 10})
+    call("POST", "/tick")
+    call("POST", "/tick")  # T2 末隔离
+    trial3 = call("POST", "/xoff/trial", {
+        "pending_frames": 5, "watermark": 6,
+        "data_propagation_ticks": 1, "signal_propagation_ticks": 2,
+    })
+    check(trial3["start_tick"] == 2 and trial3["xoff_issue_tick"] == 2,
+          "隔离接单时点起点拍号接续为 2")
+    check(trial3["isolated_rejected_count"] == 1
+          and trial3["arrivals"]["isolated_rejections"] == [{"upstream_seq": 1, "arrival_tick": 4}],
+          "隔离态到达帧按 isolated 单独计数（u1@4）")
+    check(trial3["buffer_full_rejected_count"] == 0
+          and trial3["first_buffer_full_rejection"] is None,
+          "隔离拒收不计入满缓存拒收")
+    # 原演练仍可推进
+    t3 = post_tick()
+    check(t3["tick"] == 3 and t3["isolation_after"] == "isolated", "试算后原演练第 3 拍照常推进")
+
+    # GET 版本 + 参数校验（先回到 C=10 空会话，W=8 合法且全程不达水位）
+    call("POST", "/reset", {"config": {"buffer_capacity": 10, "trigger_ticks": 3, "recovery_ticks": 3}})
+    got = call("GET", "/xoff/trial?pending_frames=2&watermark=8&data_propagation_ticks=1"
+                     "&signal_propagation_ticks=3")
+    check(got is not None and got.get("xoff_issued") is False
+          and got.get("xoff", {}).get("issue_basis") == "never_reached_watermark",
+          "GET /xoff/trial 可用且覆盖未达水位路径")
+    call("POST", "/xoff/trial", {"pending_frames": 0, "watermark": 1,
+                                 "data_propagation_ticks": 1, "signal_propagation_ticks": 1},
+         expect_status=422)
+    call("POST", "/xoff/trial", {"pending_frames": 1, "watermark": 99,
+                                 "data_propagation_ticks": 1, "signal_propagation_ticks": 1},
+         expect_status=409)
+    call("GET", "/xoff/trial?pending_frames=2001&watermark=1&data_propagation_ticks=1&signal_propagation_ticks=1",
+         expect_status=422)
+
     print(f"\nHTTP 冒烟断言 {CHECKS} 项，失败 {len(FAILURES)} 项")
     if FAILURES:
         for msg in FAILURES:
